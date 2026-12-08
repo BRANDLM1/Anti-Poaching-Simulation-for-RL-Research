@@ -11,11 +11,14 @@ The debrief contains only what the poacher knows (its knowledge map and its own 
 import json
 import os
 import time
+import litellm
+from litellm.exceptions import APIConnectionError, RateLimitError, Timeout
+from openai import APIError
 from typing import Any
 
 from agents.dqn_poacher import LESSON_CONCERNS
 
-MODEL = "claude-haiku-5-5"
+MODEL = "ollama_chat/qwen3:1.7b"
 MAX_LESSONS = 10
 STRIKES_TO_DROP = 3
 
@@ -50,16 +53,18 @@ LESSON_SCHEMA: dict[str, Any] = {
 class LLMLessonWriter:
     """Calls Claude to turn a debrief into {concern: weight} plus a one-sentence lesson. Tracks cost and time."""
 
-    def __init__(self, model=MODEL, effort="low"):
-        import anthropic                          # imported here so plain DQN runs don't need the SDK
-        self.anthropic = anthropic
-        # Keys not tied to a workspace must name one per request (ANTHROPIC_WORKSPACE_ID, "wrkspc_...")
+    def __init__(self, model=MODEL, effort: str | None = "low"):
+        # Workspace ID is optional for a workspace-scoped key
         workspace = os.environ.get("ANTHROPIC_WORKSPACE_ID")
-        headers = {"anthropic-workspace-id": workspace} if workspace else None
-        # Reads ANTHROPIC_API_KEY; fails loudly if missing
-        self.client = anthropic.Anthropic(max_retries=5, default_headers=headers)
+        self.headers = (
+        {"anthropic-workspace-id": workspace} 
+        if workspace and model.startswith("anthropic/")
+        else None
+        )
+        
         self.model = model
         self.effort = effort
+
         self.calls = self.failures = 0
         self.input_tokens = self.output_tokens = 0
         self.seconds = 0.0
@@ -67,36 +72,63 @@ class LLMLessonWriter:
     def __call__(self, debrief):
         start = time.time()
         self.calls += 1
+
+        options= {}
+        if self.headers:
+            options["extra_headers"] = self.headers
+        if self.effort is not None:
+            options["reasoning_effort"] = self.effort
+
         try:
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=2000,
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": debrief}],
-                output_config=self._output_config(),
+            response = litellm.completion(
+               model = self.model,
+               max_tokens=2000,
+               num_retries = 5,
+               **options,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT}, 
+                    {"role": "user", "content": debrief}
+                ],
+                response_format={
+                    "type": "json_schema", 
+                    "json_schema": {
+                        "name": "lesson",
+                        "schema": LESSON_SCHEMA,
+                        "strict": True,
+                    }
+                }
             )
-        except (self.anthropic.APIConnectionError, self.anthropic.RateLimitError):
+        
+        except (APIConnectionError, Timeout, RateLimitError) as e:
             self.failures += 1                    # transient (after the SDK's own retries): skip this lesson
             return None
-        except self.anthropic.APIStatusError as e:
-            if e.status_code < 500:
+        except APIError as e:
+            status = getattr(e, "status_code", None)
+            if status is None or status < 500:
                 raise                             # bad request / auth / model name: fail loudly
             self.failures += 1                    # server-side trouble: skip this lesson
             return None
         finally:
             self.seconds += time.time() - start
 
-        self.input_tokens += response.usage.input_tokens
-        self.output_tokens += response.usage.output_tokens
-        if response.stop_reason in ("refusal", "max_tokens"):
+        self.input_tokens += response.usage.prompt_tokens
+        self.output_tokens += response.usage.completion_tokens
+
+        choice = response.choices[0]
+        message = choice.message
+
+        if (
+            choice.finish_reason in ("length", "content_filter", "refusal")
+            or getattr(message, "refusal", None)
+            or not message.content
+        ):
             self.failures += 1
             return None
-        data = json.loads(next(b.text for b in response.content if b.type == "text"))
+        
+        data = json.loads(message.content)
+        
         weights = {name: min(1.0, max(0.0, float(data[name]))) for name in LESSON_CONCERNS}
         return weights, data["lesson"]
-
-    def _output_config(self) -> Any:
-        return {"effort": self.effort, "format": {"type": "json_schema", "schema": LESSON_SCHEMA}}
 
     def usage(self):
         return {"llm_calls": self.calls, "llm_failures": self.failures, "llm_input_tokens": self.input_tokens,
